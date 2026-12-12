@@ -1,0 +1,1894 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lumenfold: The Cartographer's Run</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #050a14;
+    background: radial-gradient(1200px 700px at 50% 38%, #0d1b33 0%, #050a14 62%, #02050c 100%);
+    font-family: Georgia, "Times New Roman", serif;
+    overflow: hidden;
+    user-select: none; -webkit-user-select: none;
+  }
+  #wrap {
+    height: 100%; display: flex; align-items: center; justify-content: center;
+  }
+  canvas {
+    display: block;
+    width: min(100vw, calc(100vh * 1.6));
+    height: min(100vh, calc(100vw / 1.6));
+    box-shadow: 0 24px 80px rgba(0,0,0,.75), 0 0 0 1px rgba(255,196,96,.22), 0 0 64px rgba(38,120,160,.18);
+    border-radius: 10px;
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="cv" width="1280" height="800"></canvas></div>
+<script>
+"use strict";
+/* ============================================================
+   Lumenfold: The Cartographer's Run
+   A lantern-lit fog-of-war maze. Gather every memory core to
+   unseal the magenta Fold Gate, then escape before time dies.
+   Single file, fully offline, no assets: every texture, glow
+   and sound below is generated procedurally at runtime.
+   ============================================================ */
+
+const cv = document.getElementById("cv");
+const ctx = cv.getContext("2d");
+const W = 1280, H = 800;
+
+/* ---------- deterministic RNG (mulberry32) ---------- */
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+function hash2(x, y, s) {
+  let h = (x * 374761393 + y * 668265263 + (s | 0) * 974634211) | 0;
+  h = Math.imul(h ^ (h >>> 13), 1274126177);
+  return ((h ^ (h >>> 16)) >>> 0) / 4294967296;
+}
+const clamp = (v, lo, hi) => v < lo ? lo : (v > hi ? hi : v);
+const lerp = (a, b, t) => a + (b - a) * t;
+const TAU = Math.PI * 2;
+
+/* ---------- level definitions ---------- */
+/* Each level: a named chart of the Fold, bigger and meaner. */
+const LEVELS = [
+  { name: "The Sunken Antechamber", w: 15, h: 15, seed: 12061201, cores: 3, doors: 0,
+    traps: 2, wisps: 1, time: 150, fog: 6.2, par: 90,
+    wall: "#274b63", wallTop: "#3a6a86", floorA: "#16283d", floorB: "#132236",
+    accent: "#ffc460", lore: "The first chart is always drawn in pencil." },
+  { name: "Galleries of the Drowned King", w: 19, h: 19, seed: 12061202, cores: 4, doors: 1,
+    traps: 4, wisps: 2, time: 210, fog: 5.8, par: 150,
+    wall: "#2c3f6e", wallTop: "#42579a", floorA: "#182242", floorB: "#141c38",
+    accent: "#8fd8ff", lore: "His majesty locked every door twice, then lost both keys." },
+  { name: "The Verdigris Vaults", w: 23, h: 23, seed: 12061203, cores: 5, doors: 2,
+    traps: 6, wisps: 3, time: 270, fog: 5.4, par: 220,
+    wall: "#1f544c", wallTop: "#2f7a6c", floorA: "#122c2a", floorB: "#0f2523",
+    accent: "#7dffc8", lore: "Copper remembers every hand that ever turned a key here." },
+  { name: "Emberdeep Reaches", w: 29, h: 27, seed: 12061204, cores: 6, doors: 2,
+    traps: 9, wisps: 4, time: 330, fog: 5.0, par: 320,
+    wall: "#5c3348", wallTop: "#7d4763", floorA: "#2a1a2e", floorB: "#231624",
+    accent: "#ffb37d", lore: "The lantern burns amber. The dark down here burns back." },
+  { name: "The Cartographer's Heart", w: 35, h: 33, seed: 12061205, cores: 8, doors: 3,
+    traps: 12, wisps: 5, time: 420, fog: 4.7, par: 460,
+    wall: "#3a2a63", wallTop: "#52408a", floorA: "#1d1838", floorB: "#17122e",
+    accent: "#ff7dd8", lore: "Every map ends where its maker stopped walking. Walk further." },
+];
+
+const DIRS = [
+  { dx: 0, dy: -1, wall: 0, opp: 2, name: "north" },
+  { dx: 1, dy: 0, wall: 1, opp: 3, name: "east" },
+  { dx: 0, dy: 1, wall: 2, opp: 0, name: "south" },
+  { dx: -1, dy: 0, wall: 3, opp: 1, name: "west" },
+];
+
+/* ---------- maze generation ----------
+   Recursive backtracker over a cell grid, then a handful of
+   extra walls knocked down so the chart has loops to escape
+   through (a perfect maze is a corridor; a folded one breathes). */
+function generateMaze(cfg) {
+  const { w, h } = cfg;
+  const rng = mulberry32(cfg.seed);
+  const cells = [];
+  for (let y = 0; y < h; y++) {
+    const row = [];
+    for (let x = 0; x < w; x++) row.push({ x, y, walls: [true, true, true, true], seen: false });
+    cells.push(row);
+  }
+  const stack = [cells[0][0]];
+  cells[0][0].seen = true;
+  let visited = 1;
+  while (visited < w * h) {
+    const cur = stack[stack.length - 1];
+    const options = [];
+    for (const d of DIRS) {
+      const nx = cur.x + d.dx, ny = cur.y + d.dy;
+      if (nx >= 0 && ny >= 0 && nx < w && ny < h && !cells[ny][nx].seen) options.push({ d, nx, ny });
+    }
+    if (!options.length) { stack.pop(); continue; }
+    const pick = options[(rng() * options.length) | 0];
+    cur.walls[pick.d.wall] = false;
+    cells[pick.ny][pick.nx].walls[pick.d.opp] = false;
+    cells[pick.ny][pick.nx].seen = true;
+    stack.push(cells[pick.ny][pick.nx]);
+    visited++;
+  }
+  /* knock down extra walls to create loops */
+  const loops = Math.round(w * h * 0.055);
+  for (let i = 0; i < loops; i++) {
+    const x = (rng() * w) | 0, y = (rng() * h) | 0;
+    const d = DIRS[(rng() * 4) | 0];
+    const nx = x + d.dx, ny = y + d.dy;
+    if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+    cells[y][x].walls[d.wall] = false;
+    cells[ny][nx].walls[d.opp] = false;
+  }
+  return { cells, w, h, rng };
+}
+
+/* BFS distances / paths over the cell graph.
+   blocked is an optional Set of "x,y" cells treated as impassable. */
+function bfs(maze, sx, sy, blocked) {
+  const { cells, w, h } = maze;
+  const dist = new Int32Array(w * h).fill(-1);
+  const prev = new Int32Array(w * h).fill(-1);
+  const q = [sy * w + sx];
+  dist[sy * w + sx] = 0;
+  for (let head = 0; head < q.length; head++) {
+    const cur = q[head], cx = cur % w, cy = (cur / w) | 0;
+    for (const d of DIRS) {
+      if (cells[cy][cx].walls[d.wall]) continue;
+      const nx = cx + d.dx, ny = cy + d.dy;
+      if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+      const ni = ny * w + nx;
+      if (dist[ni] !== -1) continue;
+      if (blocked && blocked.has(nx + "," + ny)) continue;
+      dist[ni] = dist[cur] + 1;
+      prev[ni] = cur;
+      q.push(ni);
+    }
+  }
+  return { dist, prev };
+}
+function pathTo(maze, bfsRes, tx, ty) {
+  const { w } = maze;
+  let cur = ty * w + tx;
+  if (bfsRes.dist[cur] < 0) return null;
+  const path = [];
+  while (cur !== -1) { path.push({ x: cur % w, y: (cur / w) | 0 }); cur = bfsRes.prev[cur]; }
+  path.reverse();
+  return path;
+}
+
+/* ---------- level construction ----------
+   Placement rules keep every chart provably solvable:
+   - the gate sits at (near) the farthest cell from the start;
+   - a locked door's key is always reachable WITHOUT passing
+     any locked door, so key-then-door can never deadlock;
+   - cores, traps and wisps are spread apart by BFS distance. */
+function buildLevel(index) {
+  const cfg = LEVELS[index];
+  const maze = generateMaze(cfg);
+  const rng = maze.rng;
+  const start = { x: 0, y: cfg.h - 1 };
+  const fromStart = bfs(maze, start.x, start.y, null);
+
+  /* gate: farthest reachable cell, with a little seeded variety */
+  let far = [];
+  let best = -1;
+  for (let y = 0; y < cfg.h; y++) for (let x = 0; x < cfg.w; x++) {
+    const d = fromStart.dist[y * cfg.w + x];
+    if (d > best) { best = d; far = [{ x, y, d }]; }
+    else if (d >= best - 2) far.push({ x, y, d });
+  }
+  const gate = far[(rng() * far.length) | 0];
+
+  const taken = new Set([start.x + "," + start.y, gate.x + "," + gate.y]);
+  const keyOf = (x, y) => x + "," + y;
+
+  /* candidate cells sorted far-from-start first, shuffled within bands */
+  function candidates(minDist) {
+    const list = [];
+    for (let y = 0; y < cfg.h; y++) for (let x = 0; x < cfg.w; x++) {
+      const d = fromStart.dist[y * cfg.w + x];
+      if (d >= minDist && !taken.has(keyOf(x, y))) list.push({ x, y, d, r: rng() });
+    }
+    list.sort((a, b) => (b.d + b.r * 14) - (a.d + a.r * 14));
+    return list;
+  }
+  function spreadPick(count, minDist, minGap) {
+    const picked = [];
+    for (const c of candidates(minDist)) {
+      if (picked.length >= count) break;
+      if (taken.has(keyOf(c.x, c.y))) continue;
+      if (picked.some(p => Math.abs(p.x - c.x) + Math.abs(p.y - c.y) < minGap)) continue;
+      picked.push(c); taken.add(keyOf(c.x, c.y));
+    }
+    /* relax the gap if the chart is too tight */
+    if (picked.length < count) {
+      for (const c of candidates(minDist)) {
+        if (picked.length >= count) break;
+        if (taken.has(keyOf(c.x, c.y))) continue;
+        picked.push(c); taken.add(keyOf(c.x, c.y));
+      }
+    }
+    return picked;
+  }
+
+  /* doors first, each with a key reachable avoiding all doors */
+  const doors = [], keys = [];
+  const doorCells = new Set();
+  for (let i = 0; i < cfg.doors; i++) {
+    const spots = candidates(Math.round(best * 0.35));
+    let placed = false;
+    for (const spot of spots) {
+      if (placed) break;
+      const trial = new Set(doorCells); trial.add(keyOf(spot.x, spot.y));
+      const reach = bfs(maze, start.x, start.y, trial);
+      /* a key spot: reachable avoiding doors, not too close to start */
+      const keySpots = [];
+      for (let y = 0; y < cfg.h; y++) for (let x = 0; x < cfg.w; x++) {
+        const d = reach.dist[y * cfg.w + x];
+        if (d >= 4 && !taken.has(keyOf(x, y)) && !trial.has(keyOf(x, y)))
+          keySpots.push({ x, y, d, r: rng() });
+      }
+      if (!keySpots.length) continue;
+      keySpots.sort((a, b) => (b.d * 0.4 + b.r * 10) - (a.d * 0.4 + a.r * 10));
+      const key = keySpots[0];
+      doors.push({ x: spot.x, y: spot.y, open: false, id: i });
+      keys.push({ x: key.x, y: key.y, taken: false, id: i });
+      doorCells.add(keyOf(spot.x, spot.y));
+      taken.add(keyOf(spot.x, spot.y)); taken.add(keyOf(key.x, key.y));
+      placed = true;
+    }
+  }
+
+  const cores = spreadPick(cfg.cores, Math.round(best * 0.28), Math.max(4, cfg.w >> 2))
+    .map((c, i) => ({ x: c.x, y: c.y, taken: false, id: i, phase: rng() * TAU }));
+  const traps = spreadPick(cfg.traps, 6, 3)
+    .map(c => ({ x: c.x, y: c.y, armed: true, cool: 0 }));
+  const wisps = spreadPick(cfg.wisps, Math.round(best * 0.45), 5)
+    .map((c, i) => ({
+      x: c.x, y: c.y, px: c.x, py: c.y, tx: c.x, ty: c.y, t: 1,
+      wait: rng() * 0.8, phase: rng() * TAU, id: i,
+    }));
+
+  return { cfg, maze, start, gate, doors, keys, cores, traps, wisps, optimal: best };
+}
+
+/* ---------- game state ---------- */
+const DEMO = (() => {
+  const m = /[?&]demo=(title|play|gate|win)/.exec(location.search);
+  return m ? m[1] : null;
+})();
+
+const G = {
+  screen: "title",            // title | play | pause | win | over | campaign
+  levelIndex: 0,
+  level: null,
+  player: { x: 0, y: 0, px: 0, py: 0, tx: 0, ty: 0, t: 1, face: 1, moving: false },
+  moveQueue: [],              // queued step directions / click path
+  explored: null,             // Uint8Array permanent minimap memory
+  timeLeft: 0, steps: 0, score: 0, campaignScore: 0,
+  coresGot: 0, keysHeld: 0, hints: 3, hintPath: null, hintUntil: 0,
+  invulnUntil: 0, toast: "", toastUntil: 0,
+  particles: [], floaters: [],
+  camX: 0, camY: 0, shake: 0,
+  unlocked: 1,                // highest level selectable on title
+  result: null,               // win breakdown
+  muted: false, startedAt: 0,
+  buttons: [],                // clickable rects rebuilt each frame
+  now: 0,                     // seconds, frozen in demo mode
+};
+
+function toast(msg, secs) {
+  G.toast = msg;
+  G.toastUntil = G.now + (secs || 2.6);
+}
+function burst(cx, cy, color, n, speed) {
+  for (let i = 0; i < (n || 16); i++) {
+    const a = Math.random() * TAU, v = (0.4 + Math.random()) * (speed || 2.2);
+    G.particles.push({
+      x: cx, y: cy, vx: Math.cos(a) * v, vy: Math.sin(a) * v - 0.6,
+      life: 0, max: 0.5 + Math.random() * 0.7, color, size: 1.6 + Math.random() * 2.6,
+    });
+  }
+}
+function floater(cx, cy, text, color) {
+  G.floaters.push({ x: cx, y: cy, text, color: color || "#ffd98a", life: 0 });
+}
+
+/* ---------- procedural audio (WebAudio, no files) ---------- */
+let AC = null, masterGain = null;
+function audioInit() {
+  if (AC || DEMO) return;
+  try {
+    AC = new (window.AudioContext || window.webkitAudioContext)();
+    masterGain = AC.createGain();
+    masterGain.gain.value = G.muted ? 0 : 0.5;
+    masterGain.connect(AC.destination);
+  } catch (e) { AC = null; }
+}
+function tone(freq, dur, type, vol, slideTo, delay) {
+  if (!AC || G.muted) return;
+  const t0 = AC.currentTime + (delay || 0);
+  const osc = AC.createOscillator(), g = AC.createGain();
+  osc.type = type || "sine";
+  osc.frequency.setValueAtTime(freq, t0);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(30, slideTo), t0 + dur);
+  g.gain.setValueAtTime(0, t0);
+  g.gain.linearRampToValueAtTime(vol || 0.18, t0 + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  osc.connect(g); g.connect(masterGain);
+  osc.start(t0); osc.stop(t0 + dur + 0.05);
+}
+const SFX = {
+  step() { tone(140 + Math.random() * 40, 0.07, "triangle", 0.045, 90); },
+  bump() { tone(82, 0.12, "square", 0.05, 55); },
+  core() { [880, 1174, 1568].forEach((f, i) => tone(f, 0.34, "sine", 0.16, null, i * 0.07)); },
+  key() { tone(1318, 0.16, "triangle", 0.16); tone(1975, 0.3, "triangle", 0.14, null, 0.09); },
+  door() { tone(196, 0.5, "sawtooth", 0.07, 98); tone(392, 0.4, "triangle", 0.1, 523, 0.12); },
+  locked() { tone(220, 0.14, "square", 0.07, 185); tone(220, 0.14, "square", 0.07, 185, 0.16); },
+  trap() { tone(660, 0.28, "sawtooth", 0.12, 110); },
+  wisp() { tone(1180, 0.45, "sine", 0.15, 320); tone(590, 0.45, "triangle", 0.1, 160, 0.05); },
+  unlock() { [523, 659, 784, 1046].forEach((f, i) => tone(f, 0.5, "triangle", 0.15, null, i * 0.1)); },
+  hint() { tone(1568, 0.4, "sine", 0.1, 2093); },
+  click() { tone(740, 0.08, "triangle", 0.1, 990); },
+  win() { [523, 659, 784, 1046, 1318, 1568].forEach((f, i) => tone(f, 0.7, "triangle", 0.16, null, i * 0.13)); },
+  over() { [392, 330, 262, 196].forEach((f, i) => tone(f, 0.6, "triangle", 0.15, null, i * 0.2)); },
+};
+
+/* ---------- starting a level ---------- */
+function startLevel(index, keepCampaign) {
+  G.levelIndex = index;
+  G.level = buildLevel(index);
+  const L = G.level;
+  G.player = {
+    x: L.start.x, y: L.start.y, px: L.start.x, py: L.start.y,
+    tx: L.start.x, ty: L.start.y, t: 1, face: 1, moving: false, stepDur: 0.13,
+  };
+  G.moveQueue = [];
+  G.explored = new Uint8Array(L.cfg.w * L.cfg.h);
+  G.timeLeft = L.cfg.time;
+  G.steps = 0; G.coresGot = 0; G.keysHeld = 0; G.hints = 3;
+  G.hintPath = null; G.hintUntil = 0; G.invulnUntil = 0;
+  G.particles = []; G.floaters = [];
+  if (!keepCampaign) G.campaignScore = 0;
+  G.score = G.campaignScore;
+  G.camX = L.start.x; G.camY = L.start.y;
+  G.screen = "play";
+  G.result = null;
+  revealAround(L.start.x, L.start.y);
+  toast("Chart " + (index + 1) + " — " + L.cfg.name, 3.2);
+}
+
+function revealAround(cx, cy) {
+  const L = G.level, r = Math.ceil(L.cfg.fog) + 1;
+  for (let y = cy - r; y <= cy + r; y++) {
+    for (let x = cx - r; x <= cx + r; x++) {
+      if (x < 0 || y < 0 || x >= L.cfg.w || y >= L.cfg.h) continue;
+      const d = Math.hypot(x - cx, y - cy);
+      if (d <= L.cfg.fog + 0.6) G.explored[y * L.cfg.w + x] = 1;
+    }
+  }
+}
+
+function doorAt(x, y) {
+  return G.level.doors.find(d => d.x === x && d.y === y && !d.open) || null;
+}
+function gateUnlocked() {
+  return G.coresGot >= G.level.cores.length;
+}
+
+/* ---------- movement ---------- */
+const held = new Set();
+function tryStep(dirIdx, sprint) {
+  const L = G.level, p = G.player;
+  if (p.moving) return false;
+  const d = DIRS[dirIdx];
+  const cell = L.maze.cells[p.y][p.x];
+  if (d.dx) p.face = d.dx;
+  if (cell.walls[d.wall]) { SFX.bump(); G.shake = Math.max(G.shake, 0.12); return false; }
+  const nx = p.x + d.dx, ny = p.y + d.dy;
+  const door = doorAt(nx, ny);
+  if (door) {
+    if (G.keysHeld > 0) {
+      G.keysHeld--; door.open = true;
+      SFX.door();
+      burst(nx + 0.5, ny + 0.5, "#ffd98a", 26, 2.6);
+      floater(nx + 0.5, ny, "UNLOCKED", "#ffd98a");
+      toast("The brass key turns. The way folds open.", 2.4);
+      G.score += 150;
+    } else {
+      SFX.locked();
+      toast("Locked fast. A brass key lies somewhere on this chart.", 2.6);
+      G.shake = Math.max(G.shake, 0.18);
+      return false;
+    }
+  }
+  p.tx = nx; p.ty = ny; p.t = 0; p.moving = true;
+  p.stepDur = sprint ? 0.085 : 0.14;
+  p.fromX = p.x; p.fromY = p.y;
+  p.x = nx; p.y = ny;
+  G.steps++;
+  SFX.step();
+  return true;
+}
+
+function arrive() {
+  const L = G.level, p = G.player;
+  revealAround(p.x, p.y);
+
+  for (const core of L.cores) {
+    if (!core.taken && core.x === p.x && core.y === p.y) {
+      core.taken = true; G.coresGot++;
+      G.score += 500;
+      SFX.core();
+      burst(p.x + 0.5, p.y + 0.5, "#7df2ff", 30, 3);
+      floater(p.x + 0.5, p.y - 0.2, "+500 CORE", "#7df2ff");
+      if (gateUnlocked()) {
+        SFX.unlock();
+        toast("Every memory core recovered — the Fold Gate is OPEN!", 3.6);
+        burst(L.gate.x + 0.5, L.gate.y + 0.5, "#ff4fd8", 40, 3.4);
+      } else {
+        toast("Memory core " + G.coresGot + " of " + L.cores.length + " recovered.", 2.2);
+      }
+    }
+  }
+  for (const key of L.keys) {
+    if (!key.taken && key.x === p.x && key.y === p.y) {
+      key.taken = true; G.keysHeld++;
+      G.score += 200;
+      SFX.key();
+      burst(p.x + 0.5, p.y + 0.5, "#ffd98a", 20, 2.4);
+      floater(p.x + 0.5, p.y - 0.2, "+200 BRASS KEY", "#ffd98a");
+    }
+  }
+  for (const trap of L.traps) {
+    if (trap.armed && trap.x === p.x && trap.y === p.y) {
+      trap.armed = false; trap.cool = 6;
+      G.timeLeft = Math.max(0, G.timeLeft - 4);
+      G.shake = 0.45;
+      SFX.trap();
+      burst(p.x + 0.5, p.y + 0.5, "#ff5a4e", 24, 2.8);
+      floater(p.x + 0.5, p.y - 0.2, "-4s SNARE-RUNE", "#ff8a7d");
+      toast("A snare-rune bites the lantern light. Four seconds, gone.", 2.4);
+    }
+  }
+  if (p.x === L.gate.x && p.y === L.gate.y) {
+    if (gateUnlocked()) { winLevel(); return; }
+    toast("The Fold Gate is sealed. " + (L.cores.length - G.coresGot) +
+          " memory core(s) still glow in the dark.", 2.8);
+    SFX.locked();
+  }
+  checkWispTouch();
+}
+
+function checkWispTouch() {
+  const p = G.player;
+  if (G.now < G.invulnUntil || G.screen !== "play") return;
+  for (const w of G.level.wisps) {
+    if (Math.hypot(w.px - p.px, w.py - p.py) < 0.62) {
+      G.timeLeft = Math.max(0, G.timeLeft - 5);
+      G.score = Math.max(G.campaignScore, G.score - 250);
+      G.invulnUntil = G.now + 2.2;
+      G.shake = 0.6;
+      SFX.wisp();
+      burst(p.px + 0.5, p.py + 0.5, "#b48cff", 30, 3.2);
+      floater(p.x + 0.5, p.y - 0.3, "-5s SHADOW WISP", "#c9a8ff");
+      toast("A shadow wisp drinks five seconds of light!", 2.4);
+      /* banish the wisp to a far corner of the chart */
+      const far = farthestCellFrom(p.x, p.y);
+      w.x = w.tx = far.x; w.y = w.ty = far.y; w.px = far.x; w.py = far.y; w.t = 1; w.wait = 1.2;
+      break;
+    }
+  }
+}
+function farthestCellFrom(x, y) {
+  const L = G.level;
+  const res = bfs(L.maze, x, y, null);
+  let best = { x, y }, bd = -1;
+  for (let cy = 0; cy < L.cfg.h; cy++) for (let cx = 0; cx < L.cfg.w; cx++) {
+    const d = res.dist[cy * L.cfg.w + cx];
+    if (d > bd) { bd = d; best = { x: cx, y: cy }; }
+  }
+  return best;
+}
+
+/* ---------- hint beacon ---------- */
+function useHint() {
+  if (G.screen !== "play") return;
+  if (G.hints <= 0) { toast("No beacon oil left on this chart.", 2); SFX.locked(); return; }
+  const L = G.level, p = G.player;
+  const blocked = new Set(L.doors.filter(d => !d.open).map(d => d.x + "," + d.y));
+  const res = bfs(L.maze, p.x, p.y, blocked);
+  let target = null, td = Infinity;
+  if (gateUnlocked()) target = L.gate;
+  else {
+    for (const c of L.cores) {
+      if (c.taken) continue;
+      const d = res.dist[c.y * L.cfg.w + c.x];
+      if (d >= 0 && d < td) { td = d; target = c; }
+    }
+    if (!target) { /* cores behind doors: point at a key instead */
+      for (const k of L.keys) {
+        if (k.taken) continue;
+        const d = res.dist[k.y * L.cfg.w + k.x];
+        if (d >= 0 && d < td) { td = d; target = k; }
+      }
+    }
+  }
+  if (!target) { toast("The beacon gutters — the way is through a locked door.", 2.6); return; }
+  G.hints--;
+  G.hintPath = pathTo(L.maze, res, target.x, target.y);
+  G.hintUntil = G.now + 4;
+  SFX.hint();
+  toast("Beacon lit: follow the amber thread (" + G.hints + " left).", 2.4);
+}
+
+/* ---------- win / lose / scoring ---------- */
+function medalFor(ratio) {
+  if (ratio >= 0.85) return { name: "GOLD", color: "#ffd24e" };
+  if (ratio >= 0.55) return { name: "SILVER", color: "#d7e3f2" };
+  return { name: "BRONZE", color: "#e09a5a" };
+}
+function winLevel() {
+  const L = G.level;
+  const timeBonus = Math.round(G.timeLeft) * 15;
+  const stepBonus = Math.max(0, (L.cfg.par - G.steps)) * 8;
+  const coreScore = L.cores.length * 500;
+  const levelGain = (G.score - G.campaignScore) + timeBonus + stepBonus;
+  G.score += timeBonus + stepBonus;
+  const perfect = coreScore + L.cfg.time * 15 + L.cfg.par * 8;
+  const medal = medalFor(clamp(levelGain / perfect, 0, 1));
+  G.result = {
+    level: G.levelIndex, name: L.cfg.name, cores: G.coresGot, coresTotal: L.cores.length,
+    steps: G.steps, par: L.cfg.par, timeLeft: Math.ceil(G.timeLeft),
+    coreScore, timeBonus, stepBonus, levelGain, total: G.score, medal,
+    last: G.levelIndex >= LEVELS.length - 1,
+  };
+  G.campaignScore = G.score;
+  G.unlocked = Math.max(G.unlocked, Math.min(LEVELS.length, G.levelIndex + 2));
+  G.screen = G.result.last ? "campaign" : "win";
+  SFX.win();
+  burst(G.player.x + 0.5, G.player.y + 0.5, "#ff4fd8", 60, 4);
+  burst(G.player.x + 0.5, G.player.y + 0.5, "#ffd24e", 40, 3);
+}
+function gameOver() {
+  G.screen = "over";
+  SFX.over();
+}
+
+/* ---------- per-frame update ---------- */
+function update(dt) {
+  if (G.screen !== "play") { updateFx(dt); return; }
+  const L = G.level, p = G.player;
+
+  G.timeLeft -= dt;
+  if (G.timeLeft <= 0) { G.timeLeft = 0; gameOver(); return; }
+
+  /* queued click-path steps, then held keys */
+  if (!p.moving && G.moveQueue.length) {
+    const next = G.moveQueue.shift();
+    if (!tryStep(next, held.has("shift"))) G.moveQueue = [];
+  }
+  if (!p.moving && !G.moveQueue.length) {
+    const order = [["up", 0], ["right", 1], ["down", 2], ["left", 3]];
+    for (const [name, idx] of order) {
+      if (held.has(name)) { tryStep(idx, held.has("shift")); break; }
+    }
+  }
+  if (p.moving) {
+    p.t += dt / p.stepDur;
+    if (p.t >= 1) {
+      p.t = 1; p.moving = false; p.px = p.tx; p.py = p.ty;
+      arrive();
+      if (G.screen !== "play") { updateFx(dt); return; }
+    } else {
+      const e = p.t * p.t * (3 - 2 * p.t); /* smoothstep glide */
+      p.px = lerp(p.fromX, p.tx, e);
+      p.py = lerp(p.fromY, p.ty, e);
+    }
+  }
+  revealAround(p.x, p.y);
+
+  /* wisps drift the corridors, drawn to lantern light */
+  for (const w of L.wisps) {
+    if (w.t < 1) {
+      w.t = Math.min(1, w.t + dt / 0.42);
+      const e = w.t * w.t * (3 - 2 * w.t);
+      w.px = lerp(w.fromX, w.tx, e);
+      w.py = lerp(w.fromY, w.ty, e);
+      if (w.t >= 1) { w.x = w.tx; w.y = w.ty; }
+    } else {
+      w.wait -= dt;
+      if (w.wait <= 0) {
+        w.wait = 0.24 + Math.random() * 0.3;
+        const cell = L.maze.cells[w.y][w.x];
+        const opts = DIRS.filter(d => !cell.walls[d.wall] &&
+          !doorAt(w.x + d.dx, w.y + d.dy));
+        if (opts.length) {
+          let pick;
+          const distP = Math.hypot(p.x - w.x, p.y - w.y);
+          if (distP < 6 && Math.random() < 0.72) {
+            /* hunt: step that shrinks BFS distance to the player */
+            const res = bfs(L.maze, p.x, p.y, null);
+            pick = opts.reduce((a, b) =>
+              (res.dist[(w.y + a.dy) * L.cfg.w + (w.x + a.dx)] <=
+               res.dist[(w.y + b.dy) * L.cfg.w + (w.x + b.dx)]) ? a : b);
+          } else {
+            pick = opts[(Math.random() * opts.length) | 0];
+          }
+          w.fromX = w.x; w.fromY = w.y;
+          w.tx = w.x + pick.dx; w.ty = w.y + pick.dy; w.t = 0;
+        }
+      }
+    }
+  }
+  checkWispTouch();
+
+  for (const trap of L.traps) {
+    if (!trap.armed) { trap.cool -= dt; if (trap.cool <= 0) trap.armed = true; }
+  }
+
+  /* camera eases after the cartographer */
+  const k = 1 - Math.pow(0.0018, dt);
+  G.camX = lerp(G.camX, p.px, k);
+  G.camY = lerp(G.camY, p.py, k);
+  G.shake = Math.max(0, G.shake - dt * 1.8);
+  updateFx(dt);
+}
+function updateFx(dt) {
+  for (const pt of G.particles) {
+    pt.life += dt;
+    pt.x += pt.vx * dt; pt.y += pt.vy * dt;
+    pt.vy += 2.4 * dt; pt.vx *= (1 - 1.6 * dt);
+  }
+  G.particles = G.particles.filter(pt => pt.life < pt.max);
+  for (const f of G.floaters) f.life += dt;
+  G.floaters = G.floaters.filter(f => f.life < 1.5);
+}
+
+/* ---------- layout ---------- */
+const VIEW = { x: 24, y: 92, w: 880, h: 684 };
+const SIDE = { x: 928, y: 92, w: 328, h: 684 };
+const TILE = 46;
+
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function panel(x, y, w, h, fill, stroke) {
+  rr(x, y, w, h, 12);
+  ctx.fillStyle = fill || "rgba(10,20,38,0.88)";
+  ctx.fill();
+  ctx.strokeStyle = stroke || "rgba(255,196,96,0.35)";
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  rr(x + 3, y + 3, w - 6, h - 6, 9);
+  ctx.strokeStyle = "rgba(255,255,255,0.05)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+}
+function text(str, x, y, size, color, align, weight, font) {
+  ctx.font = (weight || "") + " " + size + "px " + (font || "Georgia, serif");
+  ctx.textAlign = align || "left";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+}
+function label(str, x, y, color, align) {
+  ctx.font = "700 11px Verdana, sans-serif";
+  ctx.textAlign = align || "left";
+  ctx.textBaseline = "middle";
+  ctx.fillStyle = color || "rgba(190,214,240,0.75)";
+  /* manual letterspacing for the engraved-plate look */
+  const spaced = str.split("").join(" ");
+  ctx.fillText(spaced, x, y);
+}
+
+/* keep the camera over the chart: near an edge the cartographer
+   leaves screen-centre instead of revealing empty dark beyond */
+function clampCam() {
+  if (!G.level) return;
+  const { w, h } = G.level.cfg;
+  const halfW = VIEW.w / TILE / 2 - 0.5, halfH = VIEW.h / TILE / 2 - 0.5;
+  G.camX = w <= halfW * 2 + 1 ? (w - 1) / 2 : clamp(G.camX, halfW, w - 1 - halfW);
+  G.camY = h <= halfH * 2 + 1 ? (h - 1) / 2 : clamp(G.camY, halfH, h - 1 - halfH);
+}
+
+/* world cell -> screen px (camera centred in VIEW) */
+function w2s(wx, wy) {
+  return {
+    x: VIEW.x + VIEW.w / 2 + (wx - G.camX - 0.5) * TILE,
+    y: VIEW.y + VIEW.h / 2 + (wy - G.camY - 0.5) * TILE,
+  };
+}
+
+/* ---------- world rendering ---------- */
+function drawWorld() {
+  clampCam();
+  const L = G.level, cfg = L.cfg, p = G.player;
+  ctx.save();
+  rr(VIEW.x, VIEW.y, VIEW.w, VIEW.h, 12);
+  ctx.clip();
+
+  /* deep background beyond the chart edge */
+  const bg = ctx.createRadialGradient(
+    VIEW.x + VIEW.w / 2, VIEW.y + VIEW.h / 2, 80,
+    VIEW.x + VIEW.w / 2, VIEW.y + VIEW.h / 2, 720);
+  bg.addColorStop(0, "#0c1a2e"); bg.addColorStop(1, "#04070f");
+  ctx.fillStyle = bg;
+  ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
+
+  const shakeX = G.shake ? (Math.random() - 0.5) * G.shake * 14 : 0;
+  const shakeY = G.shake ? (Math.random() - 0.5) * G.shake * 14 : 0;
+  ctx.translate(shakeX, shakeY);
+
+  const x0 = Math.max(0, Math.floor(G.camX - VIEW.w / TILE / 2 - 1));
+  const x1 = Math.min(cfg.w - 1, Math.ceil(G.camX + VIEW.w / TILE / 2 + 1));
+  const y0 = Math.max(0, Math.floor(G.camY - VIEW.h / TILE / 2 - 1));
+  const y1 = Math.min(cfg.h - 1, Math.ceil(G.camY + VIEW.h / TILE / 2 + 1));
+
+  /* floors: chequered stone with seeded speckle and wear */
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const s = w2s(x, y);
+    ctx.fillStyle = ((x + y) & 1) ? cfg.floorA : cfg.floorB;
+    ctx.fillRect(s.x, s.y, TILE + 1, TILE + 1);
+    const h1 = hash2(x, y, cfg.seed);
+    if (h1 > 0.72) { /* worn flagstone inset */
+      ctx.fillStyle = "rgba(255,255,255,0.045)";
+      ctx.fillRect(s.x + 6 + h1 * 8, s.y + 7, TILE - 16, TILE - 15);
+    }
+    ctx.fillStyle = "rgba(0,0,0,0.20)";
+    for (let i = 0; i < 3; i++) {
+      const hx = hash2(x * 3 + i, y, cfg.seed + i), hy = hash2(x, y * 3 + i, cfg.seed - i);
+      ctx.fillRect(s.x + 4 + hx * (TILE - 9), s.y + 4 + hy * (TILE - 9), 2.2, 2.2);
+    }
+    if (h1 < 0.16) { /* moss creeping in a corner */
+      ctx.fillStyle = "rgba(72,180,130,0.16)";
+      ctx.beginPath();
+      ctx.arc(s.x + 5, s.y + TILE - 5, 7 + h1 * 22, 0, TAU);
+      ctx.fill();
+    }
+    ctx.strokeStyle = "rgba(0,0,0,0.28)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(s.x + 0.5, s.y + 0.5, TILE, TILE);
+  }
+
+  drawHintThread();
+  drawTraps(x0, x1, y0, y1);
+  drawGate();
+  drawPickups();
+  drawDoors(x0, x1, y0, y1);
+  drawWalls(x0, x1, y0, y1);
+  drawWisps();
+  drawPlayer();
+  drawParticles();
+  drawFog(x0, x1, y0, y1);
+  drawFloaters();
+
+  ctx.restore();
+
+  /* viewport frame + lantern vignette */
+  const vg = ctx.createRadialGradient(
+    VIEW.x + VIEW.w / 2, VIEW.y + VIEW.h / 2, VIEW.h * 0.34,
+    VIEW.x + VIEW.w / 2, VIEW.y + VIEW.h / 2, VIEW.h * 0.78);
+  vg.addColorStop(0, "rgba(0,0,0,0)");
+  vg.addColorStop(1, "rgba(0,0,0,0.5)");
+  ctx.save();
+  rr(VIEW.x, VIEW.y, VIEW.w, VIEW.h, 12); ctx.clip();
+  ctx.fillStyle = vg; ctx.fillRect(VIEW.x, VIEW.y, VIEW.w, VIEW.h);
+  ctx.restore();
+  rr(VIEW.x, VIEW.y, VIEW.w, VIEW.h, 12);
+  ctx.strokeStyle = "rgba(255,196,96,0.4)"; ctx.lineWidth = 1.6; ctx.stroke();
+}
+
+function drawWalls(x0, x1, y0, y1) {
+  const L = G.level, cfg = L.cfg;
+  const thick = TILE * 0.30;
+  /* shadow pass, then stone body, then lit cap */
+  for (let pass = 0; pass < 3; pass++) {
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const cell = L.maze.cells[y][x];
+      const s = w2s(x, y);
+      for (const d of DIRS) {
+        if (!cell.walls[d.wall]) continue;
+        /* draw each shared wall once: north & west, plus far edges */
+        if (d.wall === 2 && y < cfg.h - 1) continue;
+        if (d.wall === 1 && x < cfg.w - 1) continue;
+        let wx, wy, ww, wh;
+        if (d.wall === 0) { wx = s.x - thick / 2; wy = s.y - thick / 2; ww = TILE + thick; wh = thick; }
+        if (d.wall === 2) { wx = s.x - thick / 2; wy = s.y + TILE - thick / 2; ww = TILE + thick; wh = thick; }
+        if (d.wall === 3) { wx = s.x - thick / 2; wy = s.y - thick / 2; ww = thick; wh = TILE + thick; }
+        if (d.wall === 1) { wx = s.x + TILE - thick / 2; wy = s.y - thick / 2; ww = thick; wh = TILE + thick; }
+        if (pass === 0) {
+          ctx.fillStyle = "rgba(0,0,0,0.45)";
+          ctx.fillRect(wx + 3, wy + 5, ww, wh);
+        } else if (pass === 1) {
+          ctx.fillStyle = cfg.wall;
+          ctx.fillRect(wx, wy, ww, wh);
+          /* brick courses */
+          ctx.fillStyle = "rgba(0,0,0,0.30)";
+          const horiz = ww > wh;
+          const seedH = hash2(x * 7 + d.wall, y * 7, cfg.seed);
+          for (let i = 1; i < 3; i++) {
+            const off = (i / 3) * (horiz ? ww : wh) + (seedH - 0.5) * 4;
+            if (horiz) ctx.fillRect(wx + off, wy + 1, 1.6, wh - 2);
+            else ctx.fillRect(wx + 1, wy + off, ww - 2, 1.6);
+          }
+          ctx.fillStyle = "rgba(255,255,255,0.07)";
+          if (horiz) ctx.fillRect(wx, wy + wh / 2, ww, 1.4);
+          else ctx.fillRect(wx + ww / 2, wy, 1.4, wh);
+        } else {
+          ctx.fillStyle = cfg.wallTop;
+          if (ww > wh) ctx.fillRect(wx, wy, ww, 3.4);
+          else ctx.fillRect(wx, wy, 3.4, wh);
+        }
+      }
+    }
+  }
+  /* corner pillars where walls meet */
+  for (let y = y0; y <= y1 + 1; y++) for (let x = x0; x <= x1 + 1; x++) {
+    const s = w2s(x, y);
+    ctx.fillStyle = cfg.wallTop;
+    ctx.beginPath(); ctx.arc(s.x, s.y, thick * 0.42, 0, TAU); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.16)";
+    ctx.beginPath(); ctx.arc(s.x - 1.6, s.y - 1.6, thick * 0.18, 0, TAU); ctx.fill();
+  }
+}
+
+function glowCircle(x, y, r, color, alpha) {
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+  g.addColorStop(0, color);
+  g.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.globalCompositeOperation = "lighter";
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+function drawGate() {
+  const L = G.level, open = gateUnlocked();
+  const s = w2s(L.gate.x, L.gate.y);
+  const cx = s.x + TILE / 2, cy = s.y + TILE / 2;
+  const pulse = 0.5 + 0.5 * Math.sin(G.now * 2.6);
+  /* portal plinth */
+  ctx.fillStyle = "rgba(64,10,52,0.85)";
+  rr(s.x + 3, s.y + 3, TILE - 6, TILE - 6, 9); ctx.fill();
+  ctx.strokeStyle = open ? "#ff4fd8" : "rgba(190,90,170,0.55)";
+  ctx.lineWidth = 2; ctx.stroke();
+  glowCircle(cx, cy, TILE * (open ? 1.7 + pulse * 0.35 : 0.95),
+             open ? "rgba(255,47,200,0.55)" : "rgba(190,60,170,0.30)", 0.9);
+  /* swirling fold */
+  ctx.save();
+  ctx.translate(cx, cy);
+  for (let i = 0; i < 3; i++) {
+    ctx.save();
+    ctx.rotate(G.now * (open ? 1.5 : 0.4) * (i % 2 ? -1 : 1) + i * TAU / 3);
+    ctx.strokeStyle = open ? "rgba(255,150,235,0.95)" : "rgba(220,130,205,0.6)";
+    ctx.lineWidth = 3 - i * 0.6;
+    ctx.beginPath();
+    ctx.arc(0, 0, TILE * (0.34 - i * 0.085), 0.2, Math.PI * 1.35);
+    ctx.stroke();
+    ctx.restore();
+  }
+  ctx.fillStyle = open ? "#fff0fb" : "#e9b8de";
+  ctx.beginPath(); ctx.arc(0, 0, open ? 5.5 + pulse * 1.6 : 4, 0, TAU); ctx.fill();
+  ctx.restore();
+  /* arch posts + label */
+  ctx.fillStyle = "#5c1d4e";
+  ctx.fillRect(s.x + 1, s.y + 2, 5, TILE - 4);
+  ctx.fillRect(s.x + TILE - 6, s.y + 2, 5, TILE - 4);
+  ctx.fillStyle = open ? "#ff8ae6" : "rgba(255,160,230,0.75)";
+  ctx.beginPath(); ctx.arc(s.x + 3.5, s.y + 4, 3, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(s.x + TILE - 3.5, s.y + 4, 3, 0, TAU); ctx.fill();
+  if (!open) { /* seal chains */
+    ctx.strokeStyle = "rgba(230,200,120,0.85)"; ctx.lineWidth = 2.4;
+    ctx.beginPath();
+    ctx.moveTo(s.x + 5, s.y + 9); ctx.lineTo(s.x + TILE - 5, s.y + TILE - 9);
+    ctx.moveTo(s.x + TILE - 5, s.y + 9); ctx.lineTo(s.x + 5, s.y + TILE - 9);
+    ctx.stroke();
+  }
+  label(open ? "FOLD GATE — OPEN" : "FOLD GATE — SEALED", cx, s.y - 11,
+        open ? "#ff9bec" : "rgba(255,170,235,0.8)", "center");
+}
+
+function drawPickups() {
+  const L = G.level;
+  for (const core of L.cores) {
+    if (core.taken) continue;
+    const s = w2s(core.x, core.y);
+    const cx = s.x + TILE / 2, cy = s.y + TILE / 2 + Math.sin(G.now * 2.4 + core.phase) * 3;
+    glowCircle(cx, cy, TILE * 0.95, "rgba(60,220,255,0.5)", 0.85);
+    ctx.save(); ctx.translate(cx, cy); ctx.rotate(G.now * 1.4 + core.phase);
+    ctx.fillStyle = "#aef4ff";
+    ctx.beginPath();
+    ctx.moveTo(0, -11); ctx.lineTo(7, 0); ctx.lineTo(0, 11); ctx.lineTo(-7, 0);
+    ctx.closePath(); ctx.fill();
+    ctx.fillStyle = "#1fb6d8";
+    ctx.beginPath();
+    ctx.moveTo(0, -11); ctx.lineTo(7, 0); ctx.lineTo(0, 0); ctx.lineTo(-7, 0);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath(); ctx.arc(cx, cy, 2.6, 0, TAU); ctx.fill();
+  }
+  for (const key of L.keys) {
+    if (key.taken) continue;
+    const s = w2s(key.x, key.y);
+    const cx = s.x + TILE / 2, cy = s.y + TILE / 2 + Math.sin(G.now * 2 + key.id) * 2.4;
+    glowCircle(cx, cy, TILE * 0.8, "rgba(255,196,80,0.5)", 0.85);
+    ctx.save(); ctx.translate(cx, cy); ctx.rotate(-0.6);
+    ctx.strokeStyle = "#ffd24e"; ctx.lineWidth = 3.4;
+    ctx.beginPath(); ctx.arc(-6, 0, 6, 0, TAU); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(13, 0); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(9, 0); ctx.lineTo(9, 6); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(13, 0); ctx.lineTo(13, 7); ctx.stroke();
+    ctx.restore();
+  }
+}
+
+function drawDoors(x0, x1, y0, y1) {
+  for (const door of G.level.doors) {
+    if (door.x < x0 || door.x > x1 || door.y < y0 || door.y > y1) continue;
+    const s = w2s(door.x, door.y);
+    if (door.open) {
+      ctx.fillStyle = "rgba(120,84,40,0.35)";
+      ctx.fillRect(s.x + 2, s.y + 2, 7, TILE - 4);
+      continue;
+    }
+    /* barred oak door filling the cell */
+    ctx.fillStyle = "#4a2f18";
+    rr(s.x + 3, s.y + 3, TILE - 6, TILE - 6, 5); ctx.fill();
+    for (let i = 0; i < 4; i++) {
+      ctx.fillStyle = i % 2 ? "#5b3a1f" : "#54351c";
+      ctx.fillRect(s.x + 5 + i * (TILE - 10) / 4, s.y + 5, (TILE - 10) / 4 - 1.6, TILE - 10);
+    }
+    ctx.fillStyle = "#2c2f38";
+    ctx.fillRect(s.x + 4, s.y + 9, TILE - 8, 4.6);
+    ctx.fillRect(s.x + 4, s.y + TILE - 14, TILE - 8, 4.6);
+    ctx.fillStyle = "#ffd24e";
+    ctx.beginPath(); ctx.arc(s.x + TILE / 2, s.y + TILE / 2, 6.4, 0, TAU); ctx.fill();
+    ctx.fillStyle = "#3a2a08";
+    ctx.beginPath(); ctx.arc(s.x + TILE / 2, s.y + TILE / 2 - 1.6, 2.4, 0, TAU); ctx.fill();
+    ctx.fillRect(s.x + TILE / 2 - 1.3, s.y + TILE / 2, 2.6, 4.6);
+    glowCircle(s.x + TILE / 2, s.y + TILE / 2, TILE * 0.62, "rgba(255,196,80,0.35)", 0.7);
+  }
+}
+
+function drawTraps(x0, x1, y0, y1) {
+  for (const trap of G.level.traps) {
+    if (trap.x < x0 || trap.x > x1 || trap.y < y0 || trap.y > y1) continue;
+    const s = w2s(trap.x, trap.y);
+    const cx = s.x + TILE / 2, cy = s.y + TILE / 2;
+    ctx.save(); ctx.translate(cx, cy);
+    ctx.strokeStyle = trap.armed ? "rgba(255,90,78,0.9)" : "rgba(255,90,78,0.3)";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(0, 0, TILE * 0.33, 0, TAU); ctx.stroke();
+    ctx.rotate(G.now * 0.7);
+    ctx.beginPath();
+    for (let i = 0; i < 3; i++) {
+      const a = i * TAU / 3;
+      const px = Math.cos(a) * TILE * 0.33, py = Math.sin(a) * TILE * 0.33;
+      if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+    }
+    ctx.closePath(); ctx.stroke();
+    ctx.fillStyle = trap.armed ? "#ff5a4e" : "rgba(255,90,78,0.35)";
+    ctx.beginPath(); ctx.arc(0, 0, 3, 0, TAU); ctx.fill();
+    ctx.restore();
+    if (trap.armed) glowCircle(cx, cy, TILE * 0.55, "rgba(255,60,50,0.30)", 0.65);
+  }
+}
+
+function drawHintThread() {
+  if (!G.hintPath || G.now > G.hintUntil) return;
+  const fade = clamp((G.hintUntil - G.now) / 1.2, 0, 1);
+  ctx.save();
+  ctx.globalAlpha = 0.9 * fade;
+  for (let i = 1; i < G.hintPath.length; i++) {
+    const c = G.hintPath[i];
+    const s = w2s(c.x, c.y);
+    const pulse = 0.5 + 0.5 * Math.sin(G.now * 6 - i * 0.7);
+    ctx.fillStyle = "#ffc460";
+    ctx.beginPath();
+    ctx.arc(s.x + TILE / 2, s.y + TILE / 2, 3 + pulse * 2.4, 0, TAU);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawWisps() {
+  for (const w of G.level.wisps) {
+    const s = w2s(w.px, w.py);
+    const cx = s.x + TILE / 2, cy = s.y + TILE / 2 + Math.sin(G.now * 3 + w.phase) * 3.4;
+    glowCircle(cx, cy, TILE * 1.05, "rgba(150,90,255,0.5)", 0.9);
+    ctx.save(); ctx.translate(cx, cy);
+    /* tattered shadow body */
+    ctx.fillStyle = "rgba(38,20,72,0.94)";
+    ctx.beginPath();
+    ctx.arc(0, -3, 12.5, Math.PI, 0);
+    for (let i = 0; i <= 4; i++) {
+      const fx = 12.5 - i * 6.25;
+      const fy = 9 + Math.sin(G.now * 7 + w.phase + i * 1.7) * 3.4;
+      ctx.lineTo(fx, fy);
+    }
+    ctx.closePath(); ctx.fill();
+    ctx.strokeStyle = "rgba(190,140,255,0.75)"; ctx.lineWidth = 1.6; ctx.stroke();
+    /* hollow eyes */
+    ctx.fillStyle = "#e6d4ff";
+    ctx.beginPath(); ctx.ellipse(-4.6, -4, 2.5, 3.6, 0, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.ellipse(4.6, -4, 2.5, 3.6, 0, 0, TAU); ctx.fill();
+    ctx.fillStyle = "#1a0b33";
+    ctx.beginPath(); ctx.arc(-4.6, -3.4, 1.2, 0, TAU); ctx.fill();
+    ctx.beginPath(); ctx.arc(4.6, -3.4, 1.2, 0, TAU); ctx.fill();
+    ctx.restore();
+  }
+}
+
+function drawPlayer() {
+  const p = G.player;
+  const s = w2s(p.px, p.py);
+  const bob = p.moving ? Math.abs(Math.sin(G.now * 16)) * 2.2 : Math.sin(G.now * 2.2) * 0.8;
+  const cx = s.x + TILE / 2, cy = s.y + TILE / 2 - bob;
+  const flicker = 0.92 + 0.08 * Math.sin(G.now * 11) + 0.04 * Math.sin(G.now * 23.7);
+  glowCircle(cx, cy, TILE * 2.5 * flicker, "rgba(255,180,80,0.42)", 0.95);
+
+  /* soft shadow */
+  ctx.fillStyle = "rgba(0,0,0,0.4)";
+  ctx.beginPath(); ctx.ellipse(cx, s.y + TILE - 7, 13, 4.6, 0, 0, TAU); ctx.fill();
+
+  const blink = G.now < G.invulnUntil && ((G.now * 10) | 0) % 2 === 0;
+  ctx.save();
+  ctx.translate(cx, cy);
+  if (blink) ctx.globalAlpha = 0.45;
+  /* travelling cloak */
+  const grad = ctx.createLinearGradient(0, -16, 0, 17);
+  grad.addColorStop(0, "#2e7d8c"); grad.addColorStop(1, "#17424f");
+  ctx.fillStyle = grad;
+  ctx.beginPath();
+  ctx.moveTo(0, -15);
+  ctx.quadraticCurveTo(13, -8, 12, 8);
+  ctx.quadraticCurveTo(11, 16, 0, 17);
+  ctx.quadraticCurveTo(-11, 16, -12, 8);
+  ctx.quadraticCurveTo(-13, -8, 0, -15);
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,196,96,0.8)"; ctx.lineWidth = 1.6; ctx.stroke();
+  /* sash + satchel of charts */
+  ctx.strokeStyle = "#ffc460"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(-8, -2); ctx.lineTo(8, 8); ctx.stroke();
+  ctx.fillStyle = "#8a5a2b";
+  rr(-13, 4, 9, 8, 2); ctx.fill();
+  ctx.fillStyle = "#f3e2b8";
+  ctx.fillRect(-12, 2.4, 7, 3.4);
+  /* head + wide cartographer's hat */
+  ctx.fillStyle = "#f2c79b";
+  ctx.beginPath(); ctx.arc(0, -10, 7, 0, TAU); ctx.fill();
+  ctx.fillStyle = "#6b4423";
+  ctx.beginPath(); ctx.ellipse(0, -14.5, 12.5, 3.6, 0, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(0, -15, 6.8, Math.PI, 0); ctx.fill();
+  ctx.fillStyle = "#ffc460";
+  ctx.fillRect(-6.8, -16.4, 13.6, 2.4);
+  /* eyes toward facing */
+  ctx.fillStyle = "#20303c";
+  ctx.beginPath(); ctx.arc(p.face * 2.6 - 2.4, -9.6, 1.15, 0, TAU); ctx.fill();
+  ctx.beginPath(); ctx.arc(p.face * 2.6 + 2.4, -9.6, 1.15, 0, TAU); ctx.fill();
+  /* lantern in the leading hand */
+  const lx = p.face * 14, ly = 4 + Math.sin(G.now * 3.1) * 1.4;
+  ctx.strokeStyle = "#3a2a12"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(p.face * 8, 0); ctx.lineTo(lx, ly - 7); ctx.stroke();
+  glowCircle(lx, ly, 26 * flicker, "rgba(255,205,110,0.85)", 0.95);
+  ctx.fillStyle = "#2c2110";
+  rr(lx - 5, ly - 7, 10, 13, 2.4); ctx.fill();
+  ctx.fillStyle = "#ffe3a1";
+  rr(lx - 3.4, ly - 5.2, 6.8, 9.4, 1.8); ctx.fill();
+  ctx.fillStyle = "#fff7dd";
+  ctx.beginPath(); ctx.arc(lx, ly - 0.4, 2.3, 0, TAU); ctx.fill();
+  ctx.restore();
+}
+
+function drawParticles() {
+  for (const pt of G.particles) {
+    const s = w2s(pt.x - 0.5, pt.y - 0.5);
+    const a = 1 - pt.life / pt.max;
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.fillStyle = pt.color;
+    ctx.beginPath();
+    ctx.arc(s.x + TILE / 2, s.y + TILE / 2, pt.size * a + 0.6, 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+function drawFloaters() {
+  for (const f of G.floaters) {
+    const s = w2s(f.x - 0.5, f.y - 0.5);
+    const a = clamp(1.4 - f.life, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = a;
+    ctx.font = "700 15px Verdana, sans-serif";
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    ctx.lineWidth = 3.4; ctx.strokeStyle = "rgba(4,8,16,0.85)";
+    const yy = s.y + TILE / 2 - f.life * 34;
+    ctx.strokeText(f.text, s.x + TILE / 2, yy);
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, s.x + TILE / 2, yy);
+    ctx.restore();
+  }
+}
+
+/* fog: lantern radius is bright, remembered chart is dim,
+   the uncharted dark is near-black */
+function drawFog(x0, x1, y0, y1) {
+  const L = G.level, p = G.player, fog = L.cfg.fog;
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const d = Math.hypot(x - p.px, y - p.py);
+    let alpha;
+    if (d <= fog - 1.6) alpha = 0;
+    else if (d <= fog + 0.8) alpha = ((d - (fog - 1.6)) / 2.4) * 0.62;
+    else alpha = G.explored[y * L.cfg.w + x] ? 0.66 : 0.94;
+    if (alpha <= 0.01) continue;
+    const s = w2s(x, y);
+    ctx.fillStyle = "rgba(3,6,14," + alpha.toFixed(3) + ")";
+    ctx.fillRect(s.x - 1, s.y - 1, TILE + 2, TILE + 2);
+  }
+  /* warm lantern wash at the centre */
+  const c = w2s(p.px, p.py);
+  glowCircle(c.x + TILE / 2, c.y + TILE / 2, TILE * fog * 0.92,
+             "rgba(255,176,84,0.20)", 0.8);
+}
+
+/* ---------- HUD ---------- */
+function fmtTime(sec) {
+  sec = Math.max(0, Math.ceil(sec));
+  return ((sec / 60) | 0) + ":" + String(sec % 60).padStart(2, "0");
+}
+function drawTopBar() {
+  const L = G.level, cfg = L.cfg;
+  panel(24, 16, W - 48, 62, "rgba(9,18,34,0.92)");
+  /* compass rose mark */
+  ctx.save(); ctx.translate(58, 47);
+  for (let i = 0; i < 4; i++) {
+    ctx.save(); ctx.rotate(i * Math.PI / 2 + G.now * 0.05);
+    ctx.fillStyle = i === 0 ? "#ffc460" : "rgba(180,210,240,0.75)";
+    ctx.beginPath();
+    ctx.moveTo(0, -17); ctx.lineTo(4.4, 0); ctx.lineTo(0, 4); ctx.lineTo(-4.4, 0);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+  ctx.fillStyle = "#ffe3a1";
+  ctx.beginPath(); ctx.arc(0, 0, 3, 0, TAU); ctx.fill();
+  ctx.restore();
+
+  text("LUMENFOLD", 88, 36, 21, "#ffe3a1", "left", "700");
+  label("THE CARTOGRAPHER'S RUN", 89, 58, "rgba(190,214,240,0.7)");
+
+  const midX = 470;
+  label("CHART " + (G.levelIndex + 1) + " OF " + LEVELS.length, midX, 33, cfg.accent, "center");
+  text(cfg.name, midX, 57, 19, "#eaf3ff", "center", "italic");
+
+  /* cores */
+  const coreX = 700;
+  label("MEMORY CORES", coreX, 32, "rgba(160,230,255,0.85)", "center");
+  for (let i = 0; i < L.cores.length; i++) {
+    const cx = coreX + (i - (L.cores.length - 1) / 2) * 24, cy = 56;
+    ctx.save(); ctx.translate(cx, cy);
+    if (i < G.coresGot) {
+      glowCircle(0, 0, 15, "rgba(60,220,255,0.6)", 0.9);
+      ctx.fillStyle = "#aef4ff";
+    } else ctx.fillStyle = "rgba(120,160,190,0.35)";
+    ctx.beginPath();
+    ctx.moveTo(0, -9); ctx.lineTo(6, 0); ctx.lineTo(0, 9); ctx.lineTo(-6, 0);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+
+  /* countdown */
+  const timeX = 868;
+  const frac = clamp(G.timeLeft / cfg.time, 0, 1);
+  const danger = G.timeLeft < 30;
+  label("LANTERN TIME", timeX, 32, danger ? "#ff9a8a" : "rgba(255,217,138,0.85)", "center");
+  const pulse = danger ? 0.75 + 0.25 * Math.sin(G.now * 7) : 1;
+  text(fmtTime(G.timeLeft), timeX, 54, 25,
+       danger ? "rgba(255,110,95," + pulse + ")" : "#ffd98a", "center", "700", "Verdana, sans-serif");
+  rr(timeX - 62, 69, 124, 5, 2.5);
+  ctx.fillStyle = "rgba(255,255,255,0.14)"; ctx.fill();
+  rr(timeX - 62, 69, 124 * frac, 5, 2.5);
+  ctx.fillStyle = danger ? "#ff6a55" : "#ffc460"; ctx.fill();
+
+  /* steps + score */
+  label("STEPS", 1004, 32, "rgba(190,214,240,0.8)", "center");
+  text(String(G.steps), 1004, 56, 23, "#eaf3ff", "center", "700", "Verdana, sans-serif");
+  label("SCORE", 1146, 32, "rgba(255,217,138,0.85)", "center");
+  text(G.score.toLocaleString("en-US"), 1146, 56, 23, "#ffd98a", "center", "700", "Verdana, sans-serif");
+}
+
+/* minimap: the chart fills in permanently as you explore */
+function drawMinimap() {
+  const L = G.level, cfg = L.cfg;
+  const px = SIDE.x, py = SIDE.y, pw = SIDE.w, ph = 356;
+  panel(px, py, pw, ph);
+  label("CARTOGRAPHER'S CHART", px + 18, py + 22, "#ffd98a");
+  let exploredCount = 0;
+  for (let i = 0; i < G.explored.length; i++) exploredCount += G.explored[i];
+  const pct = Math.round(100 * exploredCount / G.explored.length);
+  text(pct + "% charted", px + pw - 18, py + 22, 14, "#9fd8ff", "right", "italic");
+
+  const mapX = px + 16, mapY = py + 40, mapW = pw - 32, mapH = ph - 76;
+  /* parchment-dark backing */
+  rr(mapX, mapY, mapW, mapH, 8);
+  ctx.fillStyle = "#0a1424"; ctx.fill();
+  ctx.strokeStyle = "rgba(255,196,96,0.25)"; ctx.lineWidth = 1; ctx.stroke();
+
+  const cell = Math.min(mapW / cfg.w, mapH / cfg.h);
+  const ox = mapX + (mapW - cell * cfg.w) / 2;
+  const oy = mapY + (mapH - cell * cfg.h) / 2;
+
+  ctx.save();
+  rr(mapX, mapY, mapW, mapH, 8); ctx.clip();
+  for (let y = 0; y < cfg.h; y++) for (let x = 0; x < cfg.w; x++) {
+    const ex = G.explored[y * cfg.w + x];
+    const mx = ox + x * cell, my = oy + y * cell;
+    if (!ex) {
+      if ((x + y) % 7 === 0) {
+        ctx.fillStyle = "rgba(140,170,210,0.05)";
+        ctx.fillRect(mx, my, cell, cell);
+      }
+      continue;
+    }
+    ctx.fillStyle = ((x + y) & 1) ? "#1d3a55" : "#19334c";
+    ctx.fillRect(mx, my, cell + 0.5, cell + 0.5);
+  }
+  /* walls of charted cells */
+  ctx.strokeStyle = "rgba(214,232,250,0.92)";
+  ctx.lineWidth = Math.max(1.1, cell * 0.16);
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  for (let y = 0; y < cfg.h; y++) for (let x = 0; x < cfg.w; x++) {
+    if (!G.explored[y * cfg.w + x]) continue;
+    const c = L.maze.cells[y][x];
+    const mx = ox + x * cell, my = oy + y * cell;
+    if (c.walls[0]) { ctx.moveTo(mx, my); ctx.lineTo(mx + cell, my); }
+    if (c.walls[3]) { ctx.moveTo(mx, my); ctx.lineTo(mx, my + cell); }
+    if (c.walls[2] && y === cfg.h - 1) { ctx.moveTo(mx, my + cell); ctx.lineTo(mx + cell, my + cell); }
+    if (c.walls[1] && x === cfg.w - 1) { ctx.moveTo(mx + cell, my); ctx.lineTo(mx + cell, my + cell); }
+  }
+  ctx.stroke();
+
+  const dot = (cx, cy, r, color) => {
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(ox + (cx + 0.5) * cell, oy + (cy + 0.5) * cell, r, 0, TAU); ctx.fill();
+  };
+  for (const core of L.cores)
+    if (!core.taken && G.explored[core.y * cfg.w + core.x]) dot(core.x, core.y, Math.max(2.4, cell * 0.2), "#5ee7ff");
+  for (const key of L.keys)
+    if (!key.taken && G.explored[key.y * cfg.w + key.x]) dot(key.x, key.y, Math.max(2.4, cell * 0.2), "#ffd24e");
+  for (const door of L.doors)
+    if (!door.open && G.explored[door.y * cfg.w + door.x]) {
+      ctx.fillStyle = "#c98a4b";
+      ctx.fillRect(ox + door.x * cell + 1, oy + door.y * cell + 1, cell - 2, cell - 2);
+    }
+  /* gate marker: charted, or always once open */
+  if (G.explored[L.gate.y * cfg.w + L.gate.x] || gateUnlocked()) {
+    const gx = ox + (L.gate.x + 0.5) * cell, gy = oy + (L.gate.y + 0.5) * cell;
+    const pulse = 0.5 + 0.5 * Math.sin(G.now * 4);
+    glowCircle(gx, gy, 13 + pulse * 5, "rgba(255,47,200,0.65)", 0.95);
+    ctx.fillStyle = "#ff4fd8";
+    ctx.beginPath(); ctx.arc(gx, gy, Math.max(3, cell * 0.26), 0, TAU); ctx.fill();
+    ctx.fillStyle = "#fff";
+    ctx.beginPath(); ctx.arc(gx, gy, 1.6, 0, TAU); ctx.fill();
+  }
+  /* hint thread on the chart too */
+  if (G.hintPath && G.now <= G.hintUntil) {
+    ctx.strokeStyle = "rgba(255,196,96,0.9)";
+    ctx.lineWidth = 2; ctx.setLineDash([4, 3]);
+    ctx.beginPath();
+    G.hintPath.forEach((c, i) => {
+      const hx = ox + (c.x + 0.5) * cell, hy = oy + (c.y + 0.5) * cell;
+      if (i === 0) ctx.moveTo(hx, hy); else ctx.lineTo(hx, hy);
+    });
+    ctx.stroke(); ctx.setLineDash([]);
+  }
+  /* player arrow */
+  const p = G.player;
+  const pxx = ox + (p.px + 0.5) * cell, pyy = oy + (p.py + 0.5) * cell;
+  glowCircle(pxx, pyy, 15, "rgba(255,190,90,0.75)", 0.95);
+  ctx.fillStyle = "#ffc460";
+  ctx.beginPath(); ctx.arc(pxx, pyy, Math.max(3.2, cell * 0.3), 0, TAU); ctx.fill();
+  ctx.strokeStyle = "#fff3d6"; ctx.lineWidth = 1.6; ctx.stroke();
+  ctx.restore();
+
+  /* legend */
+  const ly = py + ph - 20;
+  const legend = [["#ffc460", "you"], ["#5ee7ff", "core"], ["#ffd24e", "key"],
+                  ["#c98a4b", "door"], ["#ff4fd8", "gate"]];
+  let lx = px + 18;
+  ctx.font = "11px Verdana, sans-serif"; ctx.textBaseline = "middle"; ctx.textAlign = "left";
+  for (const [color, word] of legend) {
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(lx + 4, ly, 4, 0, TAU); ctx.fill();
+    ctx.fillStyle = "rgba(205,225,245,0.85)";
+    ctx.fillText(word, lx + 12, ly);
+    lx += 16 + ctx.measureText(word).width + 14;
+  }
+}
+
+function drawSideStats() {
+  const L = G.level, cfg = L.cfg;
+  const px = SIDE.x, py = SIDE.y + 368, pw = SIDE.w, ph = 148;
+  panel(px, py, pw, ph);
+  label("EXPEDITION", px + 18, py + 22, "#ffd98a");
+  const rows = [
+    ["Memory cores", G.coresGot + " / " + L.cores.length, "#7df2ff"],
+    ["Fold Gate", gateUnlocked() ? "OPEN — run for it!" : "sealed", gateUnlocked() ? "#ff8ae6" : "#c9a8c0"],
+    ["Brass keys held", String(G.keysHeld), "#ffd24e"],
+    ["Beacon hints (H)", String(G.hints), "#ffc460"],
+    ["Par steps", String(cfg.par), "#9fd8ff"],
+  ];
+  rows.forEach((row, i) => {
+    const y = py + 48 + i * 21;
+    text(row[0], px + 18, y, 15, "rgba(215,232,248,0.9)", "left");
+    text(row[1], px + pw - 18, y, 15, row[2], "right", "700", "Verdana, sans-serif");
+  });
+
+  const cy = py + ph + 12;
+  panel(px, cy, pw, SIDE.h - 368 - ph - 12);
+  label("CONTROLS", px + 18, cy + 22, "#ffd98a");
+  const controls = [
+    "Arrows / WASD — walk    Shift — sprint",
+    "Click a tile — walk there",
+    "H — beacon hint    R — restart chart",
+    "P / Esc — pause    M — " + (G.muted ? "unmute" : "mute"),
+  ];
+  controls.forEach((line, i) => {
+    text(line, px + 18, cy + 44 + i * 20, 14.5, "rgba(205,225,245,0.88)", "left", "", "Verdana, sans-serif");
+  });
+  /* lore line, word-wrapped to the panel */
+  ctx.font = "italic 13px Georgia, serif";
+  const loreWords = ("“" + cfg.lore + "”").split(" ");
+  let loreLine = "", loreY = cy + 44 + controls.length * 20 + 4;
+  for (const word of loreWords) {
+    if (ctx.measureText(loreLine + word).width > pw - 36 && loreLine) {
+      text(loreLine.trim(), px + 18, loreY, 13, "rgba(255,217,138,0.75)", "left", "italic");
+      loreLine = ""; loreY += 17;
+    }
+    loreLine += word + " ";
+  }
+  if (loreLine.trim())
+    text(loreLine.trim(), px + 18, loreY, 13, "rgba(255,217,138,0.75)", "left", "italic");
+}
+
+function drawToast() {
+  if (!G.toast || G.now > G.toastUntil) return;
+  const fade = clamp((G.toastUntil - G.now) / 0.5, 0, 1);
+  ctx.save();
+  ctx.globalAlpha = fade;
+  ctx.font = "italic 19px Georgia, serif";
+  const tw = ctx.measureText(G.toast).width + 44;
+  const x = VIEW.x + (VIEW.w - tw) / 2, y = VIEW.y + VIEW.h - 52;
+  panel(x, y, tw, 38, "rgba(8,16,30,0.92)", "rgba(255,196,96,0.55)");
+  text(G.toast, VIEW.x + VIEW.w / 2, y + 20, 19, "#ffe9bd", "center", "italic");
+  ctx.restore();
+}
+
+/* clickable button, rebuilt each frame */
+function button(x, y, w, h, labelText, action, opts) {
+  opts = opts || {};
+  const hover = mouse.x >= x && mouse.x <= x + w && mouse.y >= y && mouse.y <= y + h;
+  rr(x, y, w, h, 10);
+  const grad = ctx.createLinearGradient(0, y, 0, y + h);
+  if (opts.primary) {
+    grad.addColorStop(0, hover ? "#ffd98a" : "#ffc460");
+    grad.addColorStop(1, hover ? "#f0a83e" : "#d98f2b");
+  } else {
+    grad.addColorStop(0, hover ? "rgba(52,86,128,0.95)" : "rgba(30,52,82,0.92)");
+    grad.addColorStop(1, hover ? "rgba(36,64,100,0.95)" : "rgba(20,38,64,0.92)");
+  }
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.strokeStyle = opts.primary ? "#ffe9bd" : "rgba(255,196,96,0.5)";
+  ctx.lineWidth = 1.5; ctx.stroke();
+  text(labelText, x + w / 2, y + h / 2 + 1, opts.size || 19,
+       opts.primary ? "#3a2405" : "#ffe9bd", "center", "700");
+  G.buttons.push({ x, y, w, h, action });
+}
+
+/* ---------- screens ---------- */
+function drawBackdrop() {
+  const g = ctx.createRadialGradient(W / 2, H * 0.42, 120, W / 2, H * 0.5, 900);
+  g.addColorStop(0, "#10233f"); g.addColorStop(0.55, "#081426"); g.addColorStop(1, "#03060e");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  /* drifting chart-stars */
+  for (let i = 0; i < 130; i++) {
+    const sx = hash2(i, 7, 42) * W, sy = hash2(i, 13, 42) * H;
+    const tw = 0.35 + 0.65 * Math.abs(Math.sin(G.now * 0.7 + i * 1.3));
+    ctx.fillStyle = "rgba(190,220,255," + (0.5 * tw).toFixed(3) + ")";
+    ctx.fillRect(sx, sy, 1.8, 1.8);
+  }
+  /* faint latitude arcs, like an old atlas plate */
+  ctx.strokeStyle = "rgba(120,170,220,0.07)"; ctx.lineWidth = 1.2;
+  for (let i = 0; i < 6; i++) {
+    ctx.beginPath();
+    ctx.ellipse(W / 2, H * 0.52, 240 + i * 150, 150 + i * 92, 0, 0, TAU);
+    ctx.stroke();
+  }
+}
+
+function drawTitle() {
+  drawBackdrop();
+  /* the first chart glows behind the title plate */
+  if (G.level) {
+    ctx.save();
+    ctx.globalAlpha = 0.5;
+    drawWorld();
+    ctx.restore();
+    ctx.fillStyle = "rgba(4,8,16,0.45)";
+    ctx.fillRect(0, 0, W, H);
+  }
+  const pw = 780, ph = 640, px = (W - pw) / 2, py = (H - ph) / 2;
+  panel(px, py, pw, ph, "rgba(8,17,33,0.93)", "rgba(255,196,96,0.6)");
+
+  /* lantern emblem */
+  const ex = W / 2, ey = py + 74;
+  glowCircle(ex, ey, 86, "rgba(255,190,90,0.55)", 0.95);
+  ctx.save(); ctx.translate(ex, ey);
+  ctx.strokeStyle = "#8a6a34"; ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.arc(0, -26, 11, Math.PI, 0); ctx.stroke();
+  ctx.fillStyle = "#2c2110"; rr(-17, -26, 34, 48, 6); ctx.fill();
+  ctx.strokeStyle = "#ffc460"; ctx.lineWidth = 2; rr(-17, -26, 34, 48, 6); ctx.stroke();
+  const fl = 0.9 + 0.1 * Math.sin(G.now * 9);
+  ctx.fillStyle = "#ffe3a1";
+  ctx.beginPath(); ctx.ellipse(0, 0, 8.5 * fl, 14 * fl, 0, 0, TAU); ctx.fill();
+  ctx.fillStyle = "#fff7dd";
+  ctx.beginPath(); ctx.ellipse(0, 3, 4, 7, 0, 0, TAU); ctx.fill();
+  ctx.restore();
+
+  text("LUMENFOLD", W / 2, py + 148, 64, "#ffe3a1", "center", "700");
+  label("T H E   C A R T O G R A P H E R ' S   R U N", W / 2, py + 186, "#9fd8ff", "center");
+  text("Chart the folded dark by lantern light. Gather every glowing memory core",
+       W / 2, py + 220, 19, "#dbe9f8", "center", "italic");
+  text("to unseal the magenta Fold Gate — then run, before the lantern dies.",
+       W / 2, py + 246, 19, "#dbe9f8", "center", "italic");
+
+  /* three pillars of the run */
+  const pillars = [
+    ["◆", "#5ee7ff", "RECOVER", "every memory core"],
+    ["✦", "#ff8ae6", "UNSEAL", "the Fold Gate"],
+    ["◷", "#ffc460", "ESCAPE", "before time runs out"],
+  ];
+  pillars.forEach((p, i) => {
+    const cx = W / 2 + (i - 1) * 218;
+    text(p[0], cx, py + 296, 30, p[1], "center", "700");
+    label(p[2], cx, py + 326, "#ffe9bd", "center");
+    text(p[3], cx, py + 348, 15, "rgba(205,225,245,0.85)", "center", "italic");
+  });
+
+  text("Arrows / WASD walk · Shift sprint · Click to walk · H beacon hint · P pause · M mute",
+       W / 2, py + 388, 15.5, "rgba(190,214,240,0.9)", "center", "", "Verdana, sans-serif");
+  text("Beware snare-runes (−4s) and shadow wisps (−5s). Brass keys open barred doors.",
+       W / 2, py + 414, 15.5, "rgba(255,170,160,0.9)", "center", "", "Verdana, sans-serif");
+
+  button(W / 2 - 150, py + 440, 300, 56, "▶  BEGIN THE RUN", () => {
+    audioInit(); SFX.click(); startLevel(0, false);
+  }, { primary: true, size: 21 });
+
+  label("OR CHOOSE A CHART", W / 2, py + 528, "rgba(190,214,240,0.75)", "center");
+  LEVELS.forEach((cfg, i) => {
+    const bw = 128, bx = W / 2 + (i - 2) * (bw + 12) - bw / 2, by = py + 546;
+    const locked = i + 1 > G.unlocked && !DEMO;
+    if (locked) {
+      rr(bx, by, bw, 52, 10);
+      ctx.fillStyle = "rgba(18,30,50,0.8)"; ctx.fill();
+      ctx.strokeStyle = "rgba(140,170,210,0.3)"; ctx.lineWidth = 1.2; ctx.stroke();
+      text("🔒 " + (i + 1), bx + bw / 2, by + 20, 17, "rgba(170,195,225,0.6)", "center", "700");
+      text(cfg.w + "×" + cfg.h, bx + bw / 2, by + 40, 12.5, "rgba(170,195,225,0.5)",
+           "center", "", "Verdana, sans-serif");
+    } else {
+      button(bx, by, bw, 52, "Chart " + (i + 1), () => {
+        audioInit(); SFX.click(); startLevel(i, false);
+      }, { size: 17 });
+      text(cfg.w + "×" + cfg.h + " · " + cfg.cores + " cores", bx + bw / 2, by + 66, 12,
+           "rgba(190,214,240,0.75)", "center", "", "Verdana, sans-serif");
+    }
+  });
+}
+
+function drawResultPanel(title, subtitle, rows, medal) {
+  drawBackdrop();
+  if (G.level) {
+    ctx.save(); ctx.globalAlpha = 0.45; drawWorld(); ctx.restore();
+    ctx.fillStyle = "rgba(4,8,16,0.5)"; ctx.fillRect(0, 0, W, H);
+  }
+  const pw = 620, ph = 560, px = (W - pw) / 2, py = (H - ph) / 2;
+  panel(px, py, pw, ph, "rgba(8,17,33,0.95)", "rgba(255,196,96,0.6)");
+  text(title, W / 2, py + 62, 44, "#ffe3a1", "center", "700");
+  text(subtitle, W / 2, py + 102, 18, "#cfe2f6", "center", "italic");
+
+  if (medal) {
+    const mx = W / 2, my = py + 168;
+    glowCircle(mx, my, 70, "rgba(255,210,78,0.45)", 0.9);
+    ctx.save(); ctx.translate(mx, my);
+    ctx.fillStyle = "#8c2f4e";
+    ctx.beginPath();
+    ctx.moveTo(-13, -34); ctx.lineTo(0, -6); ctx.lineTo(13, -34); ctx.lineTo(22, -40);
+    ctx.lineTo(6, 2); ctx.lineTo(-6, 2); ctx.lineTo(-22, -40);
+    ctx.closePath(); ctx.fill();
+    const mg = ctx.createRadialGradient(-8, -10, 4, 0, 0, 34);
+    mg.addColorStop(0, "#fff3c4"); mg.addColorStop(0.55, medal.color); mg.addColorStop(1, "#9a7414");
+    ctx.fillStyle = mg;
+    ctx.beginPath(); ctx.arc(0, 8, 31, 0, TAU); ctx.fill();
+    ctx.strokeStyle = "rgba(90,60,5,0.8)"; ctx.lineWidth = 2; ctx.stroke();
+    ctx.fillStyle = "rgba(90,60,5,0.9)";
+    text("★", 0, 10, 32, "rgba(90,60,5,0.9)", "center", "700");
+    ctx.restore();
+    label(medal.name + " MEDAL", W / 2, py + 226, medal.color, "center");
+  }
+
+  const startY = py + (medal ? 262 : 150);
+  rows.forEach((row, i) => {
+    const y = startY + i * 34;
+    text(row[0], px + 70, y, 18, "rgba(215,232,248,0.92)", "left");
+    text(row[1], px + pw - 70, y, 18, row[2] || "#ffd98a", "right", "700", "Verdana, sans-serif");
+    if (i < rows.length - 1) {
+      ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 1;
+      ctx.beginPath(); ctx.moveTo(px + 70, y + 17); ctx.lineTo(px + pw - 70, y + 17); ctx.stroke();
+    }
+  });
+  return { px, py, pw, ph, endY: startY + rows.length * 34 };
+}
+
+function drawWin() {
+  const r = G.result;
+  const box = drawResultPanel(
+    r.last ? "THE ATLAS IS COMPLETE" : "CHART COMPLETE",
+    r.last ? "Every fold charted. The lantern bows to its cartographer."
+           : "“" + r.name + "” is inked, sealed and shelved.",
+    [
+      ["Memory cores recovered", r.cores + " / " + r.coresTotal + "  ·  +" + r.coreScore, "#7df2ff"],
+      ["Steps taken (par " + r.par + ")", r.steps + "  ·  +" + r.stepBonus, "#9fd8ff"],
+      ["Lantern time to spare", fmtTime(r.timeLeft) + "  ·  +" + r.timeBonus, "#ffc460"],
+      ["Chart score", "+" + r.levelGain.toLocaleString("en-US"), "#ffe3a1"],
+      ["Expedition total", r.total.toLocaleString("en-US"), "#ffd98a"],
+    ], r.medal);
+  if (r.last) {
+    button(W / 2 - 240, box.py + box.ph - 84, 220, 52, "↻  NEW EXPEDITION", () => {
+      audioInit(); SFX.click(); startLevel(0, false);
+    }, { primary: true, size: 17 });
+    button(W / 2 + 20, box.py + box.ph - 84, 220, 52, "TITLE", () => {
+      SFX.click(); G.screen = "title"; prepareTitleBackdrop();
+    }, { size: 17 });
+  } else {
+    button(W / 2 - 250, box.py + box.ph - 84, 240, 52,
+           "▶  CHART " + (r.level + 2) + " — " + LEVELS[r.level + 1].w + "×" + LEVELS[r.level + 1].h,
+           () => { audioInit(); SFX.click(); startLevel(r.level + 1, true); },
+           { primary: true, size: 17 });
+    button(W / 2 + 10, box.py + box.ph - 84, 240, 52, "↻  REPLAY CHART", () => {
+      audioInit(); SFX.click(); G.campaignScore -= r.levelGain; startLevel(r.level, true);
+    }, { size: 17 });
+  }
+}
+
+function drawOver() {
+  const L = G.level;
+  const box = drawResultPanel(
+    "THE LANTERN DIES",
+    "Darkness folds over “" + L.cfg.name + "” — this time.",
+    [
+      ["Memory cores recovered", G.coresGot + " / " + L.cores.length, "#7df2ff"],
+      ["Steps wandered", String(G.steps), "#9fd8ff"],
+      ["Fold Gate", gateUnlocked() ? "was OPEN" : "still sealed", "#ff8ae6"],
+      ["Score kept", G.score.toLocaleString("en-US"), "#ffd98a"],
+    ], null);
+  /* a guttering lantern */
+  const ex = W / 2, ey = box.py + 330;
+  glowCircle(ex, ey, 44, "rgba(255,150,70,0.35)", 0.8);
+  ctx.save(); ctx.translate(ex, ey);
+  ctx.fillStyle = "#2c2110"; rr(-15, -22, 30, 42, 6); ctx.fill();
+  ctx.strokeStyle = "rgba(255,196,96,0.6)"; ctx.lineWidth = 2; rr(-15, -22, 30, 42, 6); ctx.stroke();
+  ctx.fillStyle = "rgba(255,180,100,0.75)";
+  ctx.beginPath(); ctx.ellipse(0, 6, 4.5, 7, 0.25, 0, TAU); ctx.fill();
+  ctx.restore();
+  button(W / 2 - 250, box.py + box.ph - 84, 240, 52, "↻  RELIGHT & RETRY", () => {
+    audioInit(); SFX.click(); startLevel(G.levelIndex, true);
+  }, { primary: true, size: 17 });
+  button(W / 2 + 10, box.py + box.ph - 84, 240, 52, "TITLE", () => {
+    SFX.click(); G.screen = "title"; prepareTitleBackdrop();
+  }, { size: 17 });
+}
+
+function drawPause() {
+  drawPlay();
+  ctx.fillStyle = "rgba(3,6,14,0.66)";
+  ctx.fillRect(0, 0, W, H);
+  const pw = 460, ph = 360, px = (W - pw) / 2, py = (H - ph) / 2;
+  panel(px, py, pw, ph, "rgba(8,17,33,0.96)", "rgba(255,196,96,0.6)");
+  text("PAUSED", W / 2, py + 58, 40, "#ffe3a1", "center", "700");
+  text("The lantern holds its breath.", W / 2, py + 96, 17, "#cfe2f6", "center", "italic");
+  button(W / 2 - 130, py + 128, 260, 50, "▶  RESUME", () => { SFX.click(); G.screen = "play"; },
+         { primary: true });
+  button(W / 2 - 130, py + 192, 260, 50, "↻  RESTART CHART", () => {
+    SFX.click(); startLevel(G.levelIndex, true);
+  });
+  button(W / 2 - 130, py + 256, 260, 50, "TITLE", () => {
+    SFX.click(); G.screen = "title"; prepareTitleBackdrop();
+  });
+}
+
+function drawPlay() {
+  drawBackdrop();
+  drawTopBar();
+  drawWorld();
+  drawMinimap();
+  drawSideStats();
+  drawToast();
+}
+
+function render() {
+  G.buttons = [];
+  if (G.screen === "title") drawTitle();
+  else if (G.screen === "play") drawPlay();
+  else if (G.screen === "pause") drawPause();
+  else if (G.screen === "win" || G.screen === "campaign") drawWin();
+  else if (G.screen === "over") drawOver();
+}
+
+/* ---------- input ---------- */
+const mouse = { x: -99, y: -99 };
+const KEYMAP = {
+  ArrowUp: "up", KeyW: "up", ArrowRight: "right", KeyD: "right",
+  ArrowDown: "down", KeyS: "down", ArrowLeft: "left", KeyA: "left",
+};
+window.addEventListener("keydown", (e) => {
+  audioInit();
+  if (KEYMAP[e.code] || e.code === "Space") e.preventDefault();
+  if (KEYMAP[e.code]) held.add(KEYMAP[e.code]);
+  if (e.code === "ShiftLeft" || e.code === "ShiftRight") held.add("shift");
+  if (e.repeat) return;
+
+  if (e.code === "KeyM") {
+    G.muted = !G.muted;
+    if (masterGain) masterGain.gain.value = G.muted ? 0 : 0.5;
+    if (G.screen === "play") toast(G.muted ? "Sound off." : "Sound on.", 1.4);
+  }
+  if (G.screen === "title" && (e.code === "Enter" || e.code === "Space")) {
+    SFX.click(); startLevel(0, false);
+  } else if (G.screen === "play") {
+    if (e.code === "KeyH") useHint();
+    if (e.code === "KeyR") { SFX.click(); startLevel(G.levelIndex, true); }
+    if (e.code === "KeyP" || e.code === "Escape") G.screen = "pause";
+  } else if (G.screen === "pause") {
+    if (e.code === "KeyP" || e.code === "Escape" || e.code === "Enter") G.screen = "play";
+    if (e.code === "KeyR") startLevel(G.levelIndex, true);
+  } else if (G.screen === "win" || G.screen === "campaign") {
+    if (e.code === "Enter" || e.code === "Space") {
+      if (G.result.last) startLevel(0, false);
+      else startLevel(G.result.level + 1, true);
+    }
+    if (e.code === "KeyR") {
+      G.campaignScore -= G.result.levelGain;
+      startLevel(G.result.level, true);
+    }
+  } else if (G.screen === "over") {
+    if (e.code === "Enter" || e.code === "Space" || e.code === "KeyR")
+      startLevel(G.levelIndex, true);
+  }
+});
+window.addEventListener("keyup", (e) => {
+  if (KEYMAP[e.code]) held.delete(KEYMAP[e.code]);
+  if (e.code === "ShiftLeft" || e.code === "ShiftRight") held.delete("shift");
+});
+window.addEventListener("blur", () => held.clear());
+
+function canvasPos(e) {
+  const rect = cv.getBoundingClientRect();
+  return {
+    x: (e.clientX - rect.left) * (W / rect.width),
+    y: (e.clientY - rect.top) * (H / rect.height),
+  };
+}
+cv.addEventListener("mousemove", (e) => {
+  const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y;
+});
+cv.addEventListener("click", (e) => {
+  audioInit();
+  const p = canvasPos(e); mouse.x = p.x; mouse.y = p.y;
+  for (const b of G.buttons) {
+    if (p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h) {
+      b.action();
+      return;
+    }
+  }
+  if (G.screen !== "play") return;
+  /* click-to-walk: pathfind over charted-or-not corridors,
+     respecting locked doors (a held key still opens them) */
+  if (p.x < VIEW.x || p.x > VIEW.x + VIEW.w || p.y < VIEW.y || p.y > VIEW.y + VIEW.h) return;
+  const tx = Math.round(G.camX + (p.x - VIEW.x - VIEW.w / 2) / TILE);
+  const ty = Math.round(G.camY + (p.y - VIEW.y - VIEW.h / 2) / TILE);
+  const L = G.level;
+  if (tx < 0 || ty < 0 || tx >= L.cfg.w || ty >= L.cfg.h) return;
+  const blocked = new Set(
+    L.doors.filter(d => !d.open && G.keysHeld === 0).map(d => d.x + "," + d.y));
+  const res = bfs(L.maze, G.player.x, G.player.y, blocked);
+  const path = pathTo(L.maze, res, tx, ty);
+  if (!path || path.length < 2) return;
+  G.moveQueue = [];
+  for (let i = 1; i < path.length; i++) {
+    const dx = path[i].x - path[i - 1].x, dy = path[i].y - path[i - 1].y;
+    G.moveQueue.push(DIRS.findIndex(d => d.dx === dx && d.dy === dy));
+  }
+  /* a small ripple where the cartographer was sent */
+  burst(tx + 0.5, ty + 0.5, "#ffc460", 10, 1.6);
+});
+
+/* ---------- title backdrop + demo scenes ----------
+   Demo scenes are deterministic, timer-frozen tableaux used
+   for screenshots: ?demo=title|play|gate|win            */
+/* demo-only: ink a narrow band of chart, not the full lantern radius */
+function markExplored(cx, cy, r) {
+  const L = G.level;
+  for (let y = cy - Math.ceil(r); y <= cy + Math.ceil(r); y++)
+    for (let x = cx - Math.ceil(r); x <= cx + Math.ceil(r); x++) {
+      if (x < 0 || y < 0 || x >= L.cfg.w || y >= L.cfg.h) continue;
+      if (Math.hypot(x - cx, y - cy) <= r) G.explored[y * L.cfg.w + x] = 1;
+    }
+}
+
+function prepareTitleBackdrop() {
+  const keepScreen = G.screen;
+  startLevel(1, false);
+  G.screen = keepScreen === "title" ? "title" : G.screen;
+  /* stand near the chart's heart so the maze glows behind the plate */
+  const L = G.level;
+  const mid = { x: (L.cfg.w / 2) | 0, y: (L.cfg.h / 2) | 0 };
+  for (let y = 0; y < L.cfg.h; y++) for (let x = 0; x < L.cfg.w; x++)
+    if (Math.hypot(x - mid.x, y - mid.y) <= 11) G.explored[y * L.cfg.w + x] = 1;
+  G.player.x = G.player.px = G.player.tx = mid.x;
+  G.player.y = G.player.py = G.player.ty = mid.y;
+  G.camX = mid.x; G.camY = mid.y;
+  revealAround(mid.x, mid.y);
+  G.screen = "title";
+}
+
+function setupDemo(kind) {
+  G.now = 12.34; /* fixed clock: identical frame every load */
+  if (kind === "title") {
+    prepareTitleBackdrop();
+    return;
+  }
+  if (kind === "play") {
+    startLevel(1, false);
+    const L = G.level;
+    /* walk the true route toward the gate, stopping mid-chart */
+    const res = bfs(L.maze, L.start.x, L.start.y, null);
+    const route = pathTo(L.maze, res, L.gate.x, L.gate.y);
+    /* stop mid-route at the most central cell, for a full frame */
+    let stopAt = Math.floor(route.length * 0.5), bestCentral = -1;
+    for (let i = Math.floor(route.length * 0.34); i < route.length * 0.68; i++) {
+      const c = route[i];
+      const central = Math.min(c.x, c.y, L.cfg.w - 1 - c.x, L.cfg.h - 1 - c.y);
+      if (central > bestCentral) { bestCentral = central; stopAt = i; }
+    }
+    for (let i = 0; i <= stopAt; i++) markExplored(route[i].x, route[i].y, 2.3);
+    /* chart a few side branches so the minimap looks hand-drawn */
+    for (let i = 4; i < stopAt; i += 6) markExplored(route[i].x, route[i].y, 3.6);
+    const here = route[stopAt];
+    G.player.x = G.player.px = G.player.tx = here.x;
+    G.player.y = G.player.py = G.player.ty = here.y;
+    G.player.face = 1;
+    G.camX = here.x; G.camY = here.y;
+    revealAround(here.x, here.y);
+    /* two cores already in the satchel, one glowing nearby */
+    let got = 0;
+    for (const core of L.cores) {
+      if (got < 2) { core.taken = true; got++; }
+    }
+    G.coresGot = 2;
+    const nearCore = L.cores.find(c => !c.taken);
+    if (nearCore) { /* bring the next core into lantern range for the shot */
+      const spot = route[Math.min(route.length - 1, stopAt + 4)];
+      nearCore.x = spot.x; nearCore.y = spot.y;
+      markExplored(spot.x, spot.y, 3);
+    }
+    G.steps = 87; G.score = 1450; G.campaignScore = 0;
+    G.timeLeft = 142; G.keysHeld = 1; G.hints = 2;
+    /* a wisp drifts into the lantern edge, another haunts the chart */
+    const wispSpot = route[Math.max(0, stopAt - 5)];
+    if (L.wisps[0]) {
+      L.wisps[0].x = L.wisps[0].px = L.wisps[0].tx = wispSpot.x;
+      L.wisps[0].y = L.wisps[0].py = L.wisps[0].ty = wispSpot.y;
+      markExplored(wispSpot.x, wispSpot.y, 2.6);
+    }
+    /* beacon thread toward the next core */
+    const blocked = new Set(L.doors.filter(d => !d.open).map(d => d.x + "," + d.y));
+    const res2 = bfs(L.maze, here.x, here.y, blocked);
+    if (nearCore) G.hintPath = pathTo(L.maze, res2, nearCore.x, nearCore.y);
+    G.hintUntil = G.now + 99;
+    toast("Memory core 2 of 4 recovered — the beacon thread burns amber.", 99);
+    G.screen = "play";
+    return;
+  }
+  if (kind === "gate") {
+    startLevel(3, false); /* Emberdeep: its gate sits mid-chart, in frame */
+    const L = G.level;
+    for (const core of L.cores) core.taken = true;
+    G.coresGot = L.cores.length;
+    for (const key of L.keys) key.taken = true;
+    for (const door of L.doors) door.open = true;
+    /* chart most of the vault, stand beside the open gate */
+    const res = bfs(L.maze, L.gate.x, L.gate.y, null);
+    for (let y = 0; y < L.cfg.h; y++) for (let x = 0; x < L.cfg.w; x++)
+      if (res.dist[y * L.cfg.w + x] >= 0 && res.dist[y * L.cfg.w + x] <= 15)
+        G.explored[y * L.cfg.w + x] = 1;
+    const approach = pathTo(L.maze, bfs(L.maze, L.start.x, L.start.y, null), L.gate.x, L.gate.y);
+    const stand = approach[approach.length - 3] || approach[approach.length - 2];
+    for (const c of approach) markExplored(c.x, c.y, 2.4);
+    G.player.x = G.player.px = G.player.tx = stand.x;
+    G.player.y = G.player.py = G.player.ty = stand.y;
+    G.player.face = L.gate.x >= stand.x ? 1 : -1;
+    G.camX = (stand.x + L.gate.x) / 2; G.camY = (stand.y + L.gate.y) / 2;
+    revealAround(stand.x, stand.y); revealAround(L.gate.x, L.gate.y);
+    G.steps = 286; G.score = 5400; G.timeLeft = 164; G.keysHeld = 0; G.hints = 1;
+    toast("Every memory core recovered — the Fold Gate is OPEN!", 99);
+    G.screen = "play";
+    return;
+  }
+  if (kind === "win") {
+    startLevel(1, false);
+    const L = G.level;
+    for (const core of L.cores) core.taken = true;
+    G.coresGot = L.cores.length;
+    G.player.x = G.player.px = L.gate.x;
+    G.player.y = G.player.py = L.gate.y;
+    G.camX = L.gate.x; G.camY = L.gate.y;
+    const res = bfs(L.maze, L.gate.x, L.gate.y, null);
+    for (let y = 0; y < L.cfg.h; y++) for (let x = 0; x < L.cfg.w; x++)
+      if (res.dist[y * L.cfg.w + x] >= 0 && res.dist[y * L.cfg.w + x] <= 30)
+        G.explored[y * L.cfg.w + x] = 1;
+    G.steps = 118; G.timeLeft = 96; G.score = 2650; G.campaignScore = 0;
+    winLevel();
+    /* winLevel reads the live score; pin the tableau numbers */
+    G.result.medal = { name: "GOLD", color: "#ffd24e" };
+    G.screen = "win";
+    return;
+  }
+}
+
+/* ---------- boot + main loop ---------- */
+if (DEMO) {
+  setupDemo(DEMO);
+  render(); render();
+  window.__shotReady = true;
+} else {
+  prepareTitleBackdrop();
+  let last = performance.now();
+  function frame(t) {
+    const dt = Math.min(0.05, (t - last) / 1000);
+    last = t;
+    G.now += dt;
+    update(dt);
+    render();
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
